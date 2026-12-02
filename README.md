@@ -383,33 +383,6 @@ cd frontend && npm install && npm run dev
 
 ---
 
-## 🗺️ Roadmap
-
-- [x] **Phase 1:** Monorepo foundation, FastAPI + Next.js skeletons, Docker stack
-- [x] **Phase 2:** GitHub OAuth, repository import, async ingestion, live WebSocket status
-- [x] **Phase 3:** Tree-sitter extraction, Neo4j security graph, LangGraph/Gemini reasoning, PR review
-- [ ] Durable job queue and worker pool (replace in-process background tasks)
-- [ ] Shared pub/sub for WebSockets to enable horizontal scaling
-- [ ] WebSocket authentication
-- [ ] Real embeddings in Qdrant (currently placeholder vectors)
-- [ ] Go extractor and deeper data-flow analysis
-- [ ] Multi-step reasoning graph (triage → deep-dive → remediation)
-- [ ] GitHub App with automatic PR comments
-
----
-
-## 🤝 Contributing
-
-Contributions, issues, and ideas are welcome.
-
-1. Fork the repo and create a branch: `git checkout -b feat/amazing-idea`
-2. Commit your changes
-3. Open a pull request describing what you changed and why
-
-New to the codebase? Start with [`docs/architecture.md`](docs/architecture.md). Its **"What Actually Matters Most"** section is a guided tour of the key files.
-
----
-
 <div align="center">
 
 **Built to make attackers' favorite blind spots visible.** 🛡️
