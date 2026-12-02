@@ -195,24 +195,6 @@ For the full design, worked examples and trade-offs, see the **[documentation](d
 
 ---
 
-## 📚 Documentation
-
-The [`docs/`](docs/README.md) folder is a complete guide to the project, meant to be read in order:
-
-| # | Chapter | What it covers |
-|---|---|---|
-| 1 | [Overview](docs/01-overview.md) | The problem, security vocabulary, a worked example, what users do |
-| 2 | [Architecture](docs/02-architecture.md) | Components, why each datastore, end-to-end flows, directory map |
-| 3 | [Analysis engine](docs/03-analysis-engine.md) | Parsing, extraction, auth detection, call graph, rules, LLM, embeddings |
-| 4 | [PR review](docs/04-pr-review.md) | Graph-delta review of pull requests |
-| 5 | [Jobs & real-time](docs/05-jobs-and-realtime.md) | Postgres job queue, crash recovery, Redis pub/sub, WebSockets |
-| 6 | [Security model](docs/06-security.md) | Threats and the control for each |
-| 7 | [Data model & API](docs/07-data-model-and-api.md) | Every table and endpoint |
-| 8 | [Frontend](docs/08-frontend.md) | Screens, data flow, components |
-| 9 | [Operations](docs/09-operations.md) | Configuration, running, testing, troubleshooting, scaling |
-| 10 | [Interview guide](docs/10-interview-guide.md) | Pitches, Q&A, trade-offs, limitations |
-
----
 
 ## 🧱 Tech stack
 
