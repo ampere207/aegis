@@ -3,6 +3,26 @@ import React from 'react'
 import Link from 'next/link'
 import { Shield, Github as GithubIcon, ChevronRight, Activity, GitBranch, Terminal } from 'lucide-react'
 import { useAuthStore } from '@/store/authStore'
+import { useSearchParams } from 'next/navigation'
+
+const AUTH_ERRORS: Record<string, string> = {
+  invalid_oauth_state: 'Sign-in expired or was tampered with. Please try again.',
+  token_exchange_failed: 'GitHub rejected the sign-in. Please try again.',
+  github_profile_failed: 'Could not read your GitHub profile.',
+  github_oauth_not_configured: 'GitHub OAuth is not configured on the server (GITHUB_CLIENT_ID).',
+  access_denied: 'GitHub access was denied.',
+}
+
+function AuthError() {
+  const params = useSearchParams()
+  const code = params.get('auth_error')
+  if (!code) return null
+  return (
+    <div className="mx-auto max-w-3xl mt-6 rounded-md border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-300">
+      {AUTH_ERRORS[code] || `Sign-in failed (${code}).`}
+    </div>
+  )
+}
 
 export default function Home() {
   const { isAuthenticated } = useAuthStore()
@@ -38,6 +58,8 @@ export default function Home() {
           </div>
         </div>
       </header>
+
+      <React.Suspense fallback={null}><AuthError /></React.Suspense>
 
       {/* Hero Section */}
       <main className="flex-1 w-full mx-auto px-4 max-w-7xl">
@@ -132,7 +154,7 @@ export default function Home() {
           <div className="flex flex-col items-center gap-4 px-8 md:flex-row md:gap-2 md:px-0">
             <Shield className="h-5 w-5" />
             <p className="text-center text-sm leading-loose text-muted-foreground md:text-left">
-              Aegis Security Intelligence Platform. The foundation mapped for Phase 1.
+              Aegis · architectural security intelligence for modern codebases.
             </p>
           </div>
         </div>

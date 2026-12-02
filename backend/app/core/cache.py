@@ -1,46 +1,54 @@
+"""Redis-backed response caching keyed per repository, with explicit invalidation."""
+import functools
+import hashlib
 import json
 import logging
-import functools
-from typing import Any, Callable
-from .config import settings
-from ..services.redis_client import RedisClient
+from typing import Any, Awaitable, Callable
+
+from ..services.redis_client import redis_client
 
 logger = logging.getLogger(__name__)
 
-def cache_response(key_prefix: str, expire: int = 3600):
-    """Decorator to cache function responses in Redis."""
-    def decorator(func: Callable):
-        @functools.wraps(func)
-        async def wrapper(*args, **kwargs):
-            if not settings.REDIS_URL:
-                return await func(*args, **kwargs)
-            
-            # Create a stable cache key
-            key_data = {
-                "args": args[1:] if args and hasattr(args[0], '__class__') else args, # Skip 'cls' or 'self'
-                "kwargs": kwargs
-            }
-            key = f"{key_prefix}:{hash(json.dumps(key_data, sort_keys=True))}"
-            
-            try:
-                # Try to get from cache
-                cached = await RedisClient.get(key)
-                if cached:
-                    logger.debug(f"Cache hit for {key}")
-                    return json.loads(cached)
-            except Exception as e:
-                logger.error(f"Cache read error: {e}")
+_PREFIX = "aegis:cache"
 
-            # Execute function
-            result = await func(*args, **kwargs)
-            
-            try:
-                # Save to cache
-                await RedisClient.set(key, json.dumps(result), expire)
-                logger.debug(f"Cache write for {key}")
-            except Exception as e:
-                logger.error(f"Cache write error: {e}")
-                
-            return result
+
+def cache_key(namespace: str, repo_id: int, *parts: Any) -> str:
+    # hashlib (not hash()) so keys are stable across processes and restarts.
+    digest = hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()[:24]
+    return f"{_PREFIX}:repo:{repo_id}:{namespace}:{digest}"
+
+
+async def cached(namespace: str, repo_id: int, parts: tuple, compute: Callable[[], Awaitable[Any]], expire: int = 1800) -> Any:
+    """Return a cached JSON-serializable value, computing and storing it on a miss."""
+    key = cache_key(namespace, repo_id, *parts)
+    if redis_client.available:
+        try:
+            hit = await redis_client.get(key)
+            if hit is not None:
+                return json.loads(hit)
+        except Exception as e:
+            logger.warning(f"Cache read failed for {key}: {e}")
+    value = await compute()
+    if redis_client.available:
+        try:
+            await redis_client.set(key, json.dumps(value, default=str), expire)
+        except Exception as e:
+            logger.warning(f"Cache write failed for {key}: {e}")
+    return value
+
+
+async def invalidate_repo_cache(repo_id: int) -> None:
+    try:
+        await redis_client.delete_pattern(f"{_PREFIX}:repo:{repo_id}:*")
+    except Exception as e:
+        logger.warning(f"Cache invalidation failed for repo {repo_id}: {e}")
+
+
+def cache_response(namespace: str, expire: int = 1800):
+    """Decorator for async functions whose first argument is `repo_id`."""
+    def decorator(func: Callable[..., Awaitable[Any]]):
+        @functools.wraps(func)
+        async def wrapper(repo_id: int, *args: Any, **kwargs: Any) -> Any:
+            return await cached(namespace, repo_id, (args, kwargs), lambda: func(repo_id, *args, **kwargs), expire)
         return wrapper
     return decorator

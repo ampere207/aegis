@@ -1,176 +1,257 @@
 "use client"
 
-import React, { useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useState } from 'react'
 import { useParams } from 'next/navigation'
 import Link from 'next/link'
+import { ArrowLeft, Bot, ExternalLink, GitBranch, Loader2, Radar, Route, ShieldAlert, Wifi, WifiOff } from 'lucide-react'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
-import { ArrowLeft, GitBranch, Activity } from 'lucide-react'
-import { ReactFlow, Controls, Background, MiniMap } from '@xyflow/react'
-import '@xyflow/react/dist/style.css'
-
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import GraphExplorer from '@/components/intelligence/GraphExplorer'
 import AnalysisHistoryTimeline from '@/components/intelligence/AnalysisHistoryTimeline'
 import PRAnalysisWorkspace from '@/components/intelligence/PRAnalysisWorkspace'
+import FindingsPanel from '@/components/intelligence/FindingsPanel'
+import AttackPaths from '@/components/intelligence/AttackPaths'
+import CodeExplorer from '@/components/intelligence/CodeExplorer'
+import SemanticSearch from '@/components/intelligence/SemanticSearch'
+import { SeverityCounts, StatusPill } from '@/components/intelligence/SeverityBadge'
+import { useAnalysisSocket } from '@/hooks/useAnalysisSocket'
+import { api } from '@/lib/api'
+import type { AnalysisEvent, AnalysisSummary, AttackPath, FindingsResponse, RepoDetails } from '@/lib/types'
+import { cn } from '@/lib/utils'
 
 export default function RepoDetailPage() {
   const params = useParams()
   const repoId = Number(params.id)
 
-  const [repoDetails, setRepoDetails] = useState<any>(null)
+  const [repo, setRepo] = useState<RepoDetails | null>(null)
   const [loading, setLoading] = useState(true)
-  const [analysisProgress, setAnalysisProgress] = useState<any>(null)
-  const [analyzing, setAnalyzing] = useState(false)
+  const [notFound, setNotFound] = useState(false)
+  const [findings, setFindings] = useState<FindingsResponse | null>(null)
+  const [paths, setPaths] = useState<AttackPath[]>([])
+  const [scan, setScan] = useState<AnalysisEvent | null>(null)
+  const [prEvent, setPrEvent] = useState<AnalysisEvent | null>(null)
+  const [reloadKey, setReloadKey] = useState(0)
+  const [tab, setTab] = useState('overview')
+  const [codeTarget, setCodeTarget] = useState<{ path: string; line?: number | null; nonce: number } | null>(null)
+  const [selectedAnalysis, setSelectedAnalysis] = useState<number | null>(null)
+  const [error, setError] = useState<string | null>(null)
 
-  useEffect(() => {
-    const fetchDetails = async () => {
-      try {
-        const res = await fetch(`/api/repos/${repoId}`, { credentials: 'include' })
-        if (res.ok) {
-          setRepoDetails(await res.json())
-        }
-      } catch (e) {
-        console.error(e)
-      } finally {
-        setLoading(false)
-      }
+  const loadRepo = useCallback(async () => {
+    try {
+      setRepo(await api.repo(repoId))
+    } catch (e: any) {
+      if (e.status === 404 || e.status === 401) setNotFound(true)
+    } finally {
+      setLoading(false)
     }
-    if (repoId) fetchDetails()
   }, [repoId])
+
+  const loadResults = useCallback(
+    async (analysisId?: number | null) => {
+      const [f, p] = await Promise.all([api.findings(repoId, analysisId || undefined).catch(() => null), api.attackPaths(repoId).catch(() => null)])
+      setFindings(f)
+      setPaths(p?.paths || [])
+    },
+    [repoId],
+  )
 
   useEffect(() => {
     if (!repoId) return
-    const ws = new WebSocket(`ws://localhost:8000/api/ws/analysis/${repoId}`)
-    ws.onmessage = (event) => {
-      const data = JSON.parse(event.data)
-      setAnalysisProgress(data)
-      if (data.stage === 'completed' || data.stage === 'failed') {
-        setAnalyzing(false)
-      }
-    }
-    return () => ws.close()
-  }, [repoId])
+    loadRepo()
+    loadResults()
+  }, [repoId, loadRepo, loadResults])
 
-  const triggerAnalyze = async () => {
-    setAnalyzing(true)
-    setAnalysisProgress({ stage: 'started', message: 'Requesting analysis...' })
+  const connected = useAnalysisSocket(repoId, (event) => {
+    if (event.analysis_type === 'PR') {
+      setPrEvent(event)
+      if (event.type === 'completed' || event.type === 'failed') loadRepo()
+      return
+    }
+    setScan(event)
+    if (event.type === 'completed') {
+      setSelectedAnalysis(null)
+      loadRepo()
+      loadResults()
+      setReloadKey((k) => k + 1)
+    } else if (event.type === 'failed' || event.stage === 'queued') {
+      loadRepo()
+    }
+  })
+
+  const triggerScan = async () => {
+    setError(null)
+    setScan({ type: 'progress', stage: 'queued', message: 'Requesting analysis...', progress: 0 })
     try {
-      await fetch(`/api/repos/${repoId}/analyze`, { method: 'POST', credentials: 'include' })
-    } catch (e) {
-      console.error(e)
-      setAnalyzing(false)
+      await api.analyze(repoId)
+    } catch (e: any) {
+      setError(e.message)
+      setScan(null)
     }
   }
 
-  if (loading) return <div className="p-8 text-muted-foreground animate-pulse">Initializing workspace...</div>
-  if (!repoDetails) return <div className="p-8 text-destructive">Repository context lost.</div>
+  const openLocation = useCallback((path: string, line?: number | null) => {
+    setCodeTarget({ path, line, nonce: Date.now() })
+    setTab('code')
+  }, [])
+
+  const selectAnalysis = (a: AnalysisSummary) => {
+    if (a.analysis_type === 'PR') return
+    setSelectedAnalysis(a.id)
+    loadResults(a.id)
+    setTab('overview')
+  }
+
+  if (loading) return <div className="p-8 text-muted-foreground animate-pulse">Loading workspace...</div>
+  if (notFound || !repo) return <div className="p-8 text-red-400">Repository not found.</div>
+
+  const latest = repo.analyses.find((a) => a.analysis_type !== 'PR')
+  const scanning = (scan && !['completed', 'failed'].includes(scan.stage)) || ['pending', 'running'].includes(latest?.status || '')
+  const progress = scan?.progress ?? latest?.progress ?? 0
+  const summary = findings?.summary || {}
 
   return (
-    <main className="min-h-screen bg-background text-foreground flex flex-col max-w-7xl mx-auto p-6 space-y-8">
-      {/* Header section */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-border pb-6">
+    <div className="max-w-7xl mx-auto space-y-6">
+      <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 border-b border-border pb-6">
         <div className="space-y-1">
-          <div className="flex items-center gap-2 text-sm text-muted-foreground hover:text-primary transition-colors mb-2">
-            <Link href="/dashboard" className="flex items-center gap-1">
-              <ArrowLeft className="h-3 w-3" /> Dashboard
-            </Link>
-          </div>
-          <h2 className="text-3xl font-extrabold tracking-tight bg-gradient-to-r from-primary to-primary/60 bg-clip-text text-transparent">
-            {repoDetails.full_name}
-          </h2>
-          <p className="text-muted-foreground text-sm max-w-2xl">{repoDetails.description}</p>
+          <Link href="/dashboard" className="flex items-center gap-1 text-sm text-muted-foreground hover:text-primary mb-2">
+            <ArrowLeft className="h-3 w-3" /> Dashboard
+          </Link>
+          <h2 className="text-3xl font-extrabold tracking-tight">{repo.full_name}</h2>
+          <p className="text-muted-foreground text-sm max-w-2xl">{repo.description}</p>
+          <p className="text-xs text-muted-foreground flex items-center gap-3 pt-1">
+            <span className="flex items-center gap-1"><GitBranch className="h-3 w-3" /> {repo.default_branch || 'default branch'}</span>
+            {repo.last_commit_sha && <span className="font-mono">{repo.last_commit_sha.slice(0, 10)}</span>}
+            <span className={cn('flex items-center gap-1', connected ? 'text-emerald-400' : 'text-muted-foreground')}>
+              {connected ? <Wifi className="h-3 w-3" /> : <WifiOff className="h-3 w-3" />} {connected ? 'live' : 'offline'}
+            </span>
+          </p>
         </div>
         <div className="flex items-center gap-3">
           <Button variant="outline" size="sm" asChild>
-            <a href={repoDetails.html_url} target="_blank" rel="noreferrer">GitHub</a>
+            <a href={repo.html_url} target="_blank" rel="noreferrer">GitHub <ExternalLink className="h-3 w-3 ml-1" /></a>
           </Button>
-          <Button onClick={triggerAnalyze} disabled={analyzing} size="sm" className="shadow-lg shadow-primary/20">
-            {analyzing ? 'Analysis in Progress...' : 'Full System Scan'}
+          <Button onClick={triggerScan} disabled={scanning} size="sm">
+            {scanning ? <><Loader2 className="h-4 w-4 mr-2 animate-spin" /> Scanning</> : <><Radar className="h-4 w-4 mr-2" /> Full system scan</>}
           </Button>
         </div>
       </div>
 
-      <Tabs defaultValue="intelligence" className="w-full">
-        <TabsList className="grid grid-cols-3 w-full md:w-[400px] mb-8">
-          <TabsTrigger value="intelligence">Intelligence</TabsTrigger>
-          <TabsTrigger value="pr-security">PR Analysis</TabsTrigger>
+      {error && <p className="text-sm text-red-400">{error}</p>}
+
+      {(scanning || scan?.stage === 'failed') && (
+        <Card className={cn(scan?.stage === 'failed' ? 'border-red-500/40' : 'border-primary/30')}>
+          <CardContent className="py-4 space-y-2">
+            <div className="flex items-center justify-between text-sm">
+              <span className="font-medium capitalize flex items-center gap-2">
+                {scan?.stage !== 'failed' && <span className="h-2 w-2 rounded-full bg-primary animate-ping" />}
+                {scan?.stage || latest?.stage || 'queued'}
+              </span>
+              <span className="text-xs text-muted-foreground">{progress}%</span>
+            </div>
+            <div className="h-1.5 rounded-full bg-muted overflow-hidden">
+              <div className={cn('h-full transition-all duration-500', scan?.stage === 'failed' ? 'bg-red-500' : 'bg-primary')} style={{ width: `${Math.max(progress, 4)}%` }} />
+            </div>
+            <p className={cn('text-xs', scan?.stage === 'failed' ? 'text-red-400' : 'text-muted-foreground')}>{scan?.message || 'Waiting for a worker...'}</p>
+          </CardContent>
+        </Card>
+      )}
+
+      <Tabs value={tab} onValueChange={setTab} className="w-full">
+        <TabsList className="mb-6 flex-wrap h-auto">
+          <TabsTrigger value="overview">Findings</TabsTrigger>
+          <TabsTrigger value="graph">Security graph</TabsTrigger>
+          <TabsTrigger value="paths">Attack paths {paths.length ? `(${paths.length})` : ''}</TabsTrigger>
+          <TabsTrigger value="code">Code</TabsTrigger>
+          <TabsTrigger value="pr">PR reviews</TabsTrigger>
+          <TabsTrigger value="search">Semantic search</TabsTrigger>
           <TabsTrigger value="history">History</TabsTrigger>
         </TabsList>
 
-        <TabsContent value="intelligence" className="space-y-8">
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-6">
-            <div className="md:col-span-3 space-y-6">
-              <Card className="overflow-hidden border-border/40 bg-card/50 backdrop-blur">
-                <CardHeader className="pb-2">
-                  <CardTitle className="text-lg font-bold">Security Knowledge Graph</CardTitle>
-                </CardHeader>
-                <CardContent className="p-0">
-                  <GraphExplorer />
-                </CardContent>
-              </Card>
-
-              {analysisProgress?.findings && (
-                <Card className="border-primary/20 bg-primary/5">
-                  <CardHeader>
-                    <CardTitle className="flex items-center gap-2">
-                      <Activity className="h-5 w-5 text-primary" />
-                      AI Architectural Reasoning
-                    </CardTitle>
-                  </CardHeader>
-                  <CardContent className="space-y-4">
-                    {analysisProgress.findings.map((finding: any, i: number) => (
-                      <div key={i} className="p-4 border border-border/50 rounded-xl bg-background/80 hover:border-primary/30 transition-all">
-                        <h4 className="font-bold text-sm text-primary mb-2 uppercase tracking-wide">{finding.title}</h4>
-                        <p className="text-xs text-muted-foreground leading-relaxed whitespace-pre-wrap">{finding.description}</p>
-                      </div>
-                    ))}
-                  </CardContent>
-                </Card>
-              )}
-            </div>
-
-            <div className="md:col-span-1 space-y-6">
-              <Card>
-                <CardHeader>
-                  <CardTitle className="text-sm font-medium">Active Session</CardTitle>
-                </CardHeader>
-                <CardContent>
-                  {analysisProgress ? (
-                    <div className="space-y-4">
-                      <div className="flex items-center gap-3">
-                        <div className="relative">
-                          <div className="h-3 w-3 bg-primary rounded-full animate-ping absolute" />
-                          <div className="h-3 w-3 bg-primary rounded-full" />
-                        </div>
-                        <span className="text-sm font-medium capitalize">{analysisProgress.stage}</span>
-                      </div>
-                      <p className="text-xs text-muted-foreground">{analysisProgress.message}</p>
-                    </div>
-                  ) : (
-                    <div className="text-center py-6">
-                      <p className="text-xs text-muted-foreground italic">No active scan session.</p>
-                    </div>
-                  )}
-                </CardContent>
-              </Card>
-              <AnalysisHistoryTimeline analyses={repoDetails.analyses || []} />
-            </div>
+        <TabsContent value="overview" className="space-y-6">
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+            <Stat label="Entry points" value={summary.routes} hint={summary.unauthenticated_routes !== undefined ? `${summary.unauthenticated_routes} without auth` : undefined} icon={<Route className="h-4 w-4" />} />
+            <Stat label="Attack paths" value={(summary.attack_paths || []).length} icon={<ShieldAlert className="h-4 w-4" />} />
+            <Stat label="Files analysed" value={summary.files_analyzed} hint={summary.incremental ? `${summary.files_reused} reused (incremental)` : undefined} />
+            <Stat label="AI reasoning" value={summary.llm_enabled ? `${summary.llm_findings ?? 0} insights` : 'off'} hint={summary.llm_error ? 'error, see logs' : summary.llm_enabled ? undefined : 'set GEMINI_API_KEY'} icon={<Bot className="h-4 w-4" />} />
           </div>
+          <Card>
+            <CardHeader className="flex flex-row items-center justify-between space-y-0">
+              <div>
+                <CardTitle>Findings</CardTitle>
+                <CardDescription>
+                  {findings?.analysis
+                    ? `${findings.analysis.analysis_type === 'INCREMENTAL' ? 'Incremental' : 'Full'} analysis #${findings.analysis.id}${selectedAnalysis ? ' (historical)' : ' (latest)'}`
+                    : 'No completed analysis yet.'}
+                </CardDescription>
+              </div>
+              <div className="flex items-center gap-2">
+                {findings?.analysis && <SeverityCounts counts={findings.analysis.finding_counts} compact />}
+                {selectedAnalysis && <Button variant="outline" size="sm" onClick={() => { setSelectedAnalysis(null); loadResults() }}>Show latest</Button>}
+              </div>
+            </CardHeader>
+            <CardContent>
+              <FindingsPanel findings={findings?.findings || []} onOpenLocation={openLocation} emptyText={findings?.analysis ? 'No findings. 🎉' : 'Run a full system scan to see findings.'} />
+            </CardContent>
+          </Card>
         </TabsContent>
 
-        <TabsContent value="pr-security">
-          <PRAnalysisWorkspace repoId={repoId} prNumber={1} />
+        <TabsContent value="graph">
+          <GraphExplorer repoId={repoId} reloadKey={reloadKey} onOpenLocation={openLocation} />
+        </TabsContent>
+
+        <TabsContent value="paths">
+          <Card>
+            <CardHeader>
+              <CardTitle>Attack paths</CardTitle>
+              <CardDescription>Shortest call chains from HTTP entry points to databases, command execution and other dangerous sinks.</CardDescription>
+            </CardHeader>
+            <CardContent><AttackPaths paths={paths} onOpenLocation={openLocation} /></CardContent>
+          </Card>
+        </TabsContent>
+
+        <TabsContent value="code">
+          <CodeExplorer repoId={repoId} reloadKey={reloadKey} target={codeTarget} />
+        </TabsContent>
+
+        <TabsContent value="pr">
+          <PRAnalysisWorkspace repoId={repoId} lastEvent={prEvent} onOpenLocation={openLocation} />
+        </TabsContent>
+
+        <TabsContent value="search">
+          <Card>
+            <CardHeader>
+              <CardTitle>Semantic search</CardTitle>
+              <CardDescription>Find code by meaning across routes, sinks, controls and functions.</CardDescription>
+            </CardHeader>
+            <CardContent><SemanticSearch repoId={repoId} onOpenLocation={openLocation} /></CardContent>
+          </Card>
         </TabsContent>
 
         <TabsContent value="history">
-          <div className="max-w-2xl">
-            <AnalysisHistoryTimeline analyses={repoDetails.analyses || []} />
+          <div className="max-w-2xl space-y-3">
+            <p className="text-sm text-muted-foreground">Select a completed scan to view its findings.</p>
+            <AnalysisHistoryTimeline analyses={repo.analyses} selectedId={selectedAnalysis ?? findings?.analysis?.id} onSelect={selectAnalysis} />
           </div>
         </TabsContent>
       </Tabs>
-    </main>
+
+      <div className="text-xs text-muted-foreground flex items-center gap-2">
+        Latest scan: <StatusPill status={latest?.status} stage={latest?.stage} />
+        {latest?.status === 'failed' && latest.error_message && <span className="text-red-400">{latest.error_message}</span>}
+      </div>
+    </div>
   )
 }
 
-
+function Stat({ label, value, hint, icon }: { label: string; value: React.ReactNode; hint?: string; icon?: React.ReactNode }) {
+  return (
+    <Card>
+      <CardHeader className="pb-2">
+        <CardDescription className="flex items-center gap-1.5">{icon}{label}</CardDescription>
+        <CardTitle className="text-2xl">{value ?? '—'}</CardTitle>
+        {hint && <p className="text-xs text-muted-foreground">{hint}</p>}
+      </CardHeader>
+    </Card>
+  )
+}

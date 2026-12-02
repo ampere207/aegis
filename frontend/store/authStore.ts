@@ -1,15 +1,10 @@
 import { create } from 'zustand'
-
-interface User {
-  id: number
-  login: string
-  name?: string
-  avatar_url?: string
-}
+import type { User } from '@/lib/types'
 
 interface AuthState {
   user: User | null
   isAuthenticated: boolean
+  checked: boolean
   setUser: (user: User | null) => void
   logout: () => void
 }
@@ -17,6 +12,7 @@ interface AuthState {
 export const useAuthStore = create<AuthState>((set) => ({
   user: null,
   isAuthenticated: false,
-  setUser: (user) => set({ user, isAuthenticated: !!user }),
-  logout: () => set({ user: null, isAuthenticated: false })
+  checked: false,
+  setUser: (user) => set({ user, isAuthenticated: !!user, checked: true }),
+  logout: () => set({ user: null, isAuthenticated: false, checked: true }),
 }))
