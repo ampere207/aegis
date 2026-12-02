@@ -1,3 +1,4 @@
+# Aegis local stack. Configuration is read from docker/.env (copy ../.env.example).
 services:
   postgres:
     image: postgres:15
@@ -9,22 +10,41 @@ services:
       - pgdata:/var/lib/postgresql/data
     ports:
       - '5432:5432'
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U aegis -d aegis']
+      interval: 5s
+      timeout: 5s
+      retries: 20
 
   redis:
     image: redis:7
     ports:
       - '6379:6379'
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 3s
+      retries: 20
 
   neo4j:
     image: neo4j:5
     environment:
-      NEO4J_AUTH: 'neo4j/change-me'
+      NEO4J_AUTH: 'neo4j/${NEO4J_PASSWORD:-change-me}'
+    volumes:
+      - neo4j_data:/data
     ports:
       - '7474:7474'
       - '7687:7687'
+    healthcheck:
+      test: ['CMD-SHELL', 'wget -q --spider http://localhost:7474 || exit 1']
+      interval: 10s
+      timeout: 5s
+      retries: 30
 
   qdrant:
-    image: qdrant/qdrant:v1.5.0
+    image: qdrant/qdrant:v1.12.4
+    volumes:
+      - qdrant_data:/qdrant/storage
     ports:
       - '6333:6333'
 
@@ -32,21 +52,43 @@ services:
     build:
       context: ../backend
     env_file: .env
+    environment:
+      # Jobs run in the dedicated worker service below.
+      EMBEDDED_WORKER: 'false'
     depends_on:
-      - postgres
-      - redis
-      - neo4j
-      - qdrant
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      neo4j: {condition: service_healthy}
+      qdrant: {condition: service_started}
     ports:
       - '8000:8000'
     volumes:
       - ../backend:/app
       - repos_data:/repos_storage
+    healthcheck:
+      test: ['CMD-SHELL', 'python -c "import urllib.request; urllib.request.urlopen(\"http://localhost:8000/health\")"']
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  worker:
+    build:
+      context: ../backend
+    env_file: .env
+    command: ['python', '-m', 'app.worker']
+    depends_on:
+      backend: {condition: service_healthy}
+    volumes:
+      - ../backend:/app
+      - repos_data:/repos_storage
+    restart: unless-stopped
 
   frontend:
     build:
       context: ../frontend
     env_file: .env
+    depends_on:
+      - backend
     ports:
       - '3000:3000'
     volumes:
@@ -56,3 +98,5 @@ services:
 volumes:
   pgdata:
   repos_data:
+  neo4j_data:
+  qdrant_data:

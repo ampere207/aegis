@@ -1,157 +1,312 @@
-import os
-import logging
-import uuid
+"""Full-repository analysis pipeline.
+
+    scan files ─► parse/extract (incremental, cached per content hash) ─► in-memory security graph
+        ─► Neo4j ─► deterministic rules + attack paths ─► embeddings → Qdrant ─► LLM reasoning
+
+The pipeline returns findings and a summary; persisting them is the job runner's responsibility.
+"""
 import asyncio
-from typing import List, Dict, Any
-from .parser.engine import ParserEngine, SemanticEntity
-from .parser.extractors.python import PythonExtractor
-from .parser.extractors.typescript import TypeScriptExtractor
-from .graph.builder import GraphBuilder
-from .reasoning.workflow import ReasoningWorkflow, AgentState
-from ..services.neo4j_service import Neo4jService
-from ..core import db
+import hashlib
+import logging
+import os
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Protocol, Tuple
+
 from ..core.config import settings
-from ..models.analysis import Analysis
-from ..models.finding import Finding
+from .analysis.rules import compute_attack_paths, run_rules
+from .context import build_repository_context
+from .embeddings import get_embedder
+from .graph.model import SecurityGraph, build_security_graph
+from .llm import llm_enabled
+from .parser.engine import EXTRACTOR_VERSION, EntityType, ExtractionResult, ParserEngine
+from .parser.extractors import build_extractors
+from .reasoning.workflow import ReasoningWorkflow
 
 logger = logging.getLogger(__name__)
 
+ProgressFn = Callable[[str, str, int], Awaitable[None]]
+
+SKIP_DIRS = {
+    ".git", ".hg", ".svn", "node_modules", "vendor", "venv", ".venv", "env", "__pycache__", "dist", "build",
+    ".next", ".nuxt", "out", "coverage", "site-packages", "third_party", "bower_components", ".tox", ".mypy_cache",
+    ".pytest_cache", "target", ".terraform", ".idea", ".vscode",
+}
+MINIFIED_HINTS = (".min.js", ".bundle.js", "-bundle.js", ".chunk.js")
+
+
+class SnapshotStore(Protocol):
+    async def load(self, repo_id: int) -> Dict[str, Tuple[str, str, Dict[str, Any]]]: ...
+    async def save(self, repo_id: int, changed: Dict[str, Tuple[str, str, Dict[str, Any]]], present: set) -> None: ...
+
+
+class DatabaseSnapshotStore:
+    """FileSnapshot rows in PostgreSQL."""
+
+    async def load(self, repo_id: int) -> Dict[str, Tuple[str, str, Dict[str, Any]]]:
+        from sqlalchemy import select
+        from ..core.db import session_scope
+        from ..models import FileSnapshot
+
+        async with session_scope() as session:
+            rows = (await session.execute(select(FileSnapshot).where(FileSnapshot.repository_id == repo_id))).scalars().all()
+            return {r.path: (r.sha256, r.extractor_version, r.result) for r in rows}
+
+    async def save(self, repo_id: int, changed: Dict[str, Tuple[str, str, Dict[str, Any]]], present: set) -> None:
+        from sqlalchemy import delete, select
+        from ..core.db import session_scope
+        from ..models import FileSnapshot
+
+        async with session_scope() as session:
+            existing = {
+                r.path: r for r in (await session.execute(select(FileSnapshot).where(FileSnapshot.repository_id == repo_id))).scalars().all()
+            }
+            for path, (sha, version, result) in changed.items():
+                row = existing.get(path)
+                if row is None:
+                    session.add(FileSnapshot(repository_id=repo_id, path=path, sha256=sha, language=result.get("language"), extractor_version=version, result=result))
+                else:
+                    row.sha256, row.extractor_version, row.result, row.language = sha, version, result, result.get("language")
+            stale = [p for p in existing if p not in present]
+            if stale:
+                await session.execute(delete(FileSnapshot).where(FileSnapshot.repository_id == repo_id, FileSnapshot.path.in_(stale)))
+            await session.commit()
+
+
+class MemorySnapshotStore:
+    def __init__(self) -> None:
+        self.data: Dict[int, Dict[str, Tuple[str, str, Dict[str, Any]]]] = {}
+
+    async def load(self, repo_id: int):
+        return dict(self.data.get(repo_id, {}))
+
+    async def save(self, repo_id: int, changed, present) -> None:
+        current = self.data.setdefault(repo_id, {})
+        current.update(changed)
+        for p in [p for p in current if p not in present]:
+            del current[p]
+
+
+@dataclass
+class PipelineResult:
+    findings: List[Dict[str, Any]] = field(default_factory=list)
+    summary: Dict[str, Any] = field(default_factory=dict)
+    graph: Optional[SecurityGraph] = None
+
+
+@dataclass
+class ScanResult:
+    results: Dict[str, ExtractionResult]
+    changed: Dict[str, Tuple[str, str, Dict[str, Any]]]
+    present: set
+    reused: int
+    parsed: int
+    failed: List[str]
+    skipped: int
+
+
+def iter_source_files(root: str):
+    """Yield (abs_path, rel_path) for analysable files, refusing symlinks and paths escaping `root`."""
+    real_root = os.path.realpath(root)
+    count = 0
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".") and not os.path.islink(os.path.join(dirpath, d))]
+        for name in filenames:
+            abs_path = os.path.join(dirpath, name)
+            if os.path.islink(abs_path) or name.endswith(MINIFIED_HINTS):
+                continue
+            real = os.path.realpath(abs_path)
+            if not real.startswith(real_root + os.sep):
+                continue
+            count += 1
+            if count > settings.MAX_FILES:
+                return
+            yield abs_path, os.path.relpath(abs_path, root).replace(os.sep, "/")
+
+
 class AnalysisPipeline:
-    def __init__(self, repo_id: int, repo_path: str):
+    def __init__(
+        self,
+        repo_id: int,
+        repo_path: str,
+        *,
+        repo_name: Optional[str] = None,
+        owner: Optional[str] = None,
+        progress: Optional[ProgressFn] = None,
+        snapshot_store: Optional[SnapshotStore] = None,
+        reasoning: Optional[ReasoningWorkflow] = None,
+    ):
         self.repo_id = repo_id
         self.repo_path = repo_path
+        self.repo_name = repo_name or f"repository-{repo_id}"
+        self.owner = owner or (self.repo_name.split("/")[0] if "/" in self.repo_name else "")
+        self.progress = progress
+        self.snapshots = snapshot_store or DatabaseSnapshotStore()
+        self._reasoning = reasoning
         self.parser_engine = ParserEngine()
-        self.extractors = {
-            "python": PythonExtractor(self.parser_engine),
-            "typescript": TypeScriptExtractor(self.parser_engine),
-            "tsx": TypeScriptExtractor(self.parser_engine),
-            "javascript": TypeScriptExtractor(self.parser_engine),
-        }
-        self.graph_builder = GraphBuilder(repo_id)
-        self.reasoning_workflow = ReasoningWorkflow()
+        self.extractors = build_extractors(self.parser_engine)
 
-    async def run(self):
-        """Execute the full semantic analysis pipeline."""
-        logger.info(f"Starting analysis for repo {self.repo_id} at {self.repo_path}")
-        
-        if not os.path.exists(self.repo_path):
-            logger.error(f"Repository path does not exist: {self.repo_path}")
-            return [{"title": "Error", "description": f"Repository path not found: {self.repo_path}. Ensure the repository is cloned."}]
+    async def _report(self, stage: str, message: str, pct: int) -> None:
+        logger.info(f"[repo {self.repo_id}] {stage}: {message}")
+        if self.progress:
+            try:
+                await self.progress(stage, message, pct)
+            except Exception as e:  # progress must never break analysis
+                logger.warning(f"Progress callback failed: {e}")
 
-        if not settings.GEMINI_API_KEY:
-            logger.warning("GEMINI_API_KEY not set. Skipping AI reasoning.")
-            # Return some placeholder findings
-            return [{"title": "AI Reasoning Disabled", "description": "Please set GEMINI_API_KEY to enable architectural reasoning."}]
-        
-        # 1. Scan and Parse
-        entities = []
-        for root, _, files in os.walk(self.repo_path):
-            for file in files:
-                file_path = os.path.join(root, file)
-                rel_path = os.path.relpath(file_path, self.repo_path)
-                
-                # Language detection
-                _, ext = os.path.splitext(file)
-                lang = self.parser_engine.get_language(ext)
-                if not lang:
+    # ------------------------------------------------------------ scanning
+    def _scan(self, cached: Dict[str, Tuple[str, str, Dict[str, Any]]]) -> ScanResult:
+        results: Dict[str, ExtractionResult] = {}
+        changed: Dict[str, Tuple[str, str, Dict[str, Any]]] = {}
+        present: set = set()
+        reused = parsed = skipped = 0
+        failed: List[str] = []
+        for abs_path, rel in iter_source_files(self.repo_path):
+            lang = self.parser_engine.language_for_path(rel)
+            if not lang:
+                continue
+            try:
+                if os.path.getsize(abs_path) > settings.MAX_FILE_BYTES:
+                    skipped += 1
                     continue
-                
-                # Parse
-                logger.info(f"Parsing file: {rel_path} (lang: {lang})")
+                with open(abs_path, "rb") as f:
+                    content = f.read()
+            except OSError:
+                continue
+            present.add(rel)
+            sha = hashlib.sha256(content).hexdigest()
+            hit = cached.get(rel)
+            if hit and hit[0] == sha and hit[1] == EXTRACTOR_VERSION:
                 try:
-                    tree = self.parser_engine.parse_file(file_path)
-                    if not tree:
-                        logger.warning(f"Failed to parse {rel_path}: Parser returned no tree.")
-                        continue
-                except Exception as e:
-                    logger.error(f"Parser crash on {rel_path}: {e}")
+                    results[rel] = ExtractionResult.model_validate(hit[2])
+                    reused += 1
                     continue
-                
-                # Extract
-                extractor = self.extractors.get(lang)
-                if extractor:
-                    try:
-                        file_entities = extractor.extract(rel_path, tree)
-                        entities.extend(file_entities)
-                    except Exception as e:
-                        logger.error(f"Extraction failed for {rel_path}: {e}")
-        
-        logger.info(f"Extracted {len(entities)} semantic entities")
+                except Exception:
+                    pass
+            try:
+                tree = self.parser_engine.parse_bytes(content, lang)
+                if tree is None:
+                    failed.append(rel)
+                    continue
+                res = self.extractors[lang].extract(rel, tree)
+            except Exception as e:
+                logger.error(f"Extraction failed for {rel}: {e}")
+                failed.append(rel)
+                continue
+            results[rel] = res
+            parsed += 1
+            changed[rel] = (sha, EXTRACTOR_VERSION, {**res.model_dump(), "language": lang})
+        return ScanResult(results, changed, present, reused, parsed, failed, skipped)
 
-        # 2. Build Graph
+    # ----------------------------------------------------------------- run
+    async def run(self) -> PipelineResult:
+        if not os.path.isdir(self.repo_path):
+            raise FileNotFoundError(f"Repository workspace not found: {self.repo_path}")
+
+        await self._report("parsing", "Parsing source files with Tree-sitter...", 15)
         try:
-            await self.graph_builder.build_graph(entities)
-            logger.info("Semantic graph generated")
+            cached = await self.snapshots.load(self.repo_id)
         except Exception as e:
-            logger.error(f"Graph building failed: {e}")
+            logger.warning(f"Snapshot cache unavailable, parsing everything: {e}")
+            cached = {}
+        scan = await asyncio.to_thread(self._scan, cached)
+        try:
+            await self.snapshots.save(self.repo_id, scan.changed, scan.present)
+        except Exception as e:
+            logger.warning(f"Could not save file snapshots: {e}")
+        await self._report("parsing", f"Parsed {scan.parsed} files, reused {scan.reused} unchanged, {len(scan.failed)} failed", 35)
 
-        # 3. Security Reasoning
-        graph_context = [e.model_dump() for e in entities]
-        
-        state: AgentState = {
-            "repo_context": f"Repository ID: {self.repo_id}",
-            "graph_context": graph_context,
-            "findings": [],
-            "analysis_depth": 1
+        graph = await asyncio.to_thread(build_security_graph, scan.results)
+        await self._report("graph", f"Built security graph: {len(graph.entities)} entities, {len(graph.edges)} edges", 45)
+        from ..services.neo4j_service import Neo4jService
+        graph_stored = False
+        if Neo4jService.available():
+            try:
+                await Neo4jService.replace_repository_graph(self.repo_id, self.repo_name, self.owner, graph)
+                graph_stored = True
+            except Exception as e:
+                logger.error(f"Neo4j write failed: {e}")
+
+        await self._report("rules", "Tracing attack paths and running security rules...", 55)
+        attack_paths = compute_attack_paths(graph)
+        rule_findings = run_rules(graph, attack_paths)
+
+        await self._report("indexing", "Indexing entities for semantic search...", 65)
+        embedding_provider = await self._index(graph, scan)
+
+        llm_findings: List[Dict[str, Any]] = []
+        llm_error = None
+        if llm_enabled():
+            await self._report("reasoning", "AI architectural reasoning with Gemini...", 75)
+            try:
+                context = build_repository_context(graph, attack_paths, rule_findings, self.repo_name, settings.LLM_CONTEXT_CHARS)
+                reasoning = self._reasoning or ReasoningWorkflow()
+                llm_findings = await reasoning.run(context, mode="repository")
+            except Exception as e:
+                logger.error(f"AI reasoning failed: {e}")
+                llm_error = str(e)[:500]
+
+        counts = Counter(e.type for e in graph.entities.values())
+        languages = Counter(self.parser_engine.language_for_path(p) or "unknown" for p in scan.present)
+        routes = graph.of_type(EntityType.API_ROUTE)
+        summary = {
+            "files_analyzed": len(scan.present),
+            "files_parsed": scan.parsed,
+            "files_reused": scan.reused,
+            "files_failed": len(scan.failed),
+            "files_skipped_large": scan.skipped,
+            "incremental": scan.reused > 0,
+            "languages": dict(languages),
+            "entity_counts": dict(counts),
+            "edges": len(graph.edges),
+            "routes": len(routes),
+            "unauthenticated_routes": sum(1 for r in routes if not r.metadata.get("auth_required")),
+            "attack_paths": [p for p in attack_paths if p["severity"] != "info"][:100],
+            "graph_stored": graph_stored,
+            "embedding_provider": embedding_provider,
+            "llm_enabled": llm_enabled(),
+            "llm_error": llm_error,
+            "llm_findings": len(llm_findings),
+            "rule_findings": len(rule_findings),
         }
-        
-        try:
-            reasoner = self.reasoning_workflow.create_graph()
-            final_state = await reasoner.ainvoke(state)
-            findings_data = final_state["findings"]
-            
-            # 4. Persistence
-            await self._persist_findings(findings_data)
-            await self._index_entities(entities)
-            
-            logger.info("AI Reasoning and Persistence complete")
-            return findings_data
-        except Exception as e:
-            logger.error(f"AI Reasoning failed: {e}")
-            return [{"title": "AI Error", "description": f"Failed to generate AI insights: {str(e)}"}]
+        return PipelineResult(findings=rule_findings + llm_findings, summary=summary, graph=graph)
 
-    async def _persist_findings(self, findings_data: List[Dict[str, Any]]):
-        """Save findings to PostgreSQL."""
-        async for session in db.get_db():
-            # Create a new analysis record
-            from ..models.analysis import AnalysisStatus
-            analysis = Analysis(repository_id=self.repo_id, status=AnalysisStatus.COMPLETED)
-            session.add(analysis)
-            await session.flush()
-            
-            for f in findings_data:
-                finding = Finding(
-                    analysis_id=analysis.id,
-                    title=f.get("title", "Unknown Finding"),
-                    description=f.get("description", ""),
-                    severity=f.get("severity", "medium"),
-                    type=f.get("type", "architectural"),
-                    extra_data = f.get("metadata", {})
-                )
-                session.add(finding)
-            
-            await session.commit()
-            break
-
-    async def _index_entities(self, entities: List[SemanticEntity]):
-        """Index semantic entities in Qdrant for vector intelligence."""
+    async def _index(self, graph: SecurityGraph, scan: ScanResult) -> Optional[str]:
         from ..services.qdrant_service import QdrantService
-        from qdrant_client.models import PointStruct
-        
-        points = []
-        for entity in entities:
-            # Simple hash-based vector for now (in real system, use Gemini embeddings)
-            # Placeholder 1536-dim vector
-            vector = [0.0] * 1536 
-            point_id = str(uuid.uuid4())
-            points.append(PointStruct(
-                id=point_id,
-                vector=vector,
-                payload=entity.model_dump()
-            ))
-        
-        if points:
-            await QdrantService.upsert_points(points)
-            logger.info(f"Indexed {len(points)} entities in Qdrant")
 
+        if not QdrantService.available():
+            return None
+        items = []
+        for e in graph.entities.values():
+            if e.type == EntityType.LOGIC_BLOCK:
+                continue
+            snippet = self._snippet(e.file_path, e.line_start, e.line_end)
+            text = f"{e.type.replace('_', ' ')} {e.name} in {e.file_path}. {snippet}"
+            items.append((text, {
+                "id": e.id, "name": e.name, "type": e.type, "file_path": e.file_path,
+                "line_start": e.line_start, "line_end": e.line_end, "snippet": snippet[:400],
+            }))
+        if not items:
+            return None
+        items = items[:5000]
+        embedder = get_embedder()
+        try:
+            vectors = await embedder.embed([t for t, _ in items])
+        except Exception as e:
+            logger.warning(f"Embedding with {embedder.name} failed ({e}); falling back to local embeddings")
+            embedder = get_embedder("local-hash-384")
+            vectors = await embedder.embed([t for t, _ in items])
+        try:
+            await QdrantService.replace_repository_points(self.repo_id, embedder.name, [p for _, p in items], vectors)
+            return embedder.name
+        except Exception as e:
+            logger.error(f"Qdrant indexing failed: {e}")
+            return None
 
+    def _snippet(self, rel_path: str, start: int, end: int, max_lines: int = 12) -> str:
+        try:
+            with open(os.path.join(self.repo_path, rel_path), "r", encoding="utf-8", errors="replace") as f:
+                lines = f.readlines()
+            return "".join(lines[start - 1:min(end, start - 1 + max_lines)]).strip()
+        except OSError:
+            return ""

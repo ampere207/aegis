@@ -2,31 +2,25 @@
 import '../styles/globals.css'
 import React, { useEffect } from 'react'
 import { useAuthStore } from '@/store/authStore'
+import { api } from '@/lib/api'
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   const { setUser } = useAuthStore()
 
-  const checkAuth = async () => {
-    try {
-      const res = await fetch('/api/auth/me', { credentials: 'include' })
-      if (res.ok) {
-        const data = await res.json()
-        if (data.authenticated) {
-          setUser(data.user)
-        }
-      }
-    } catch (e) {
-      console.error('Auth check failed', e)
-    }
-  }
-
   useEffect(() => {
-    checkAuth()
-  }, [])
+    api
+      .me()
+      .then((data) => setUser(data.authenticated && data.user ? data.user : null))
+      .catch(() => setUser(null))
+  }, [setUser])
 
   return (
     <html lang="en" className="dark h-full">
-      <body className="h-full bg-background text-foreground">{children}</body>
+      <head>
+        <title>Aegis · Architectural Security Intelligence</title>
+        <meta name="description" content="AI-native architectural security analysis for your codebase." />
+      </head>
+      <body className="h-full bg-background text-foreground antialiased">{children}</body>
     </html>
   )
 }

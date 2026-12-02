@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "aegis-backend"
-version = "0.1.0"
+version = "0.2.0"
 description = "Aegis backend service"
 authors = ["Aegis Team <dev@aegis.local>"]
 
@@ -8,7 +8,7 @@ authors = ["Aegis Team <dev@aegis.local>"]
 python = "^3.12"
 fastapi = "^0.101"
 uvicorn = {extras=["standard"],version="^0.22"}
-sqlalchemy = "^2.0"
+sqlalchemy = {extras=["asyncio"], version="^2.0"}
 asyncpg = "^0.29.0"
 alembic = "^1.11"
 pydantic = "^2.6"
@@ -29,11 +29,18 @@ langchain-google-genai = "^1.0.0"
 websockets = "^12.0"
 python-multipart = "^0.0.9"
 pydantic-settings = "^2.2.1"
+cryptography = ">=42"
 structlog = "^24.1.0"
 
-[tool.poetry.dev-dependencies]
+[tool.poetry.group.dev.dependencies]
 pytest = "^8.4"
+pytest-asyncio = ">=0.23"
+aiosqlite = ">=0.20"
 
 [build-system]
 requires = ["poetry-core>=1.0.0"]
 build-backend = "poetry.core.masonry.api"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
